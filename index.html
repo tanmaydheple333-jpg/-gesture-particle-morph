@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="mr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Gesture Particle Morph — 3D Studio</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #06070c; color: #f8fafc;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      user-select: none;
+    }
+    #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+    .hud-top {
+      position: fixed; top: 14px; left: 14px; right: 14px; z-index: 30;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      pointer-events: none;
+    }
+    .pill {
+      background: rgba(10, 13, 24, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(12px);
+      padding: 7px 13px; border-radius: 999px;
+      font-size: 11px; font-weight: 800; letter-spacing: 0.08em;
+    }
+    .pip {
+      position: fixed; right: 16px; top: 62px; z-index: 35;
+      width: 210px; border-radius: 14px; overflow: hidden;
+      background: rgba(10, 13, 24, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      box-shadow: 0 16px 38px rgba(0, 0, 0, 0.65);
+    }
+    .pip-body { position: relative; width: 100%; aspect-ratio: 16 / 10; background: #05070d; }
+    #pipVideo { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); opacity: 0; }
+    #pipCanvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .dock {
+      position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 35;
+      display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
+      background: rgba(10, 13, 24, 0.82);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(14px);
+      padding: 8px 12px; border-radius: 999px;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.09); color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      padding: 8px 12px; border-radius: 999px;
+      font-size: 11px; font-weight: 800; cursor: pointer;
+    }
+    button.active { background: #ffffff; color: #06070c; border-color: #ffffff; }
+    button.primary { background: linear-gradient(135deg, #38bdf8, #f472b6); color: #06070c; border: none; font-weight: 900; }
+    button.stop { background: #ef4444; color: #fff; border: none; }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+
+  <div class="hud-top">
+    <div class="pill" id="shapePill">SHAPE: SCATTER</div>
+    <div class="pill" id="gesturePill">GESTURE: AUTO</div>
+  </div>
+
+  <div class="pip">
+    <div class="pip-body">
+      <video id="pipVideo" playsinline muted autoplay></video>
+      <canvas id="pipCanvas"></canvas>
+    </div>
+  </div>
+
+  <div class="dock">
+    <button class="primary" id="btnCam">START CAM</button>
+    <button class="active" data-shape="scatter">CLOUD</button>
+    <button data-shape="heart">HEART</button>
+    <button data-shape="saturn">SATURN</button>
+    <button data-shape="text">I LOVE YOU</button>
+    <button data-shape="pillar">PILLAR</button>
+    <button data-shape="cluster">CLUSTER</button>
+  </div>
+
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm';
+
+    const stage = document.getElementById('stage');
+    const ctx = stage.getContext('2d', { alpha: false });
+    const pipVideo = document.getElementById('pipVideo');
+    const pipCanvas = document.getElementById('pipCanvas');
+    const pctx = pipCanvas.getContext('2d');
+
+    const shapePill = document.getElementById('shapePill');
+    const gesturePill = document.getElementById('gesturePill');
+    const btnCam = document.getElementById('btnCam');
+
+    const COUNT = 2200;
+    const BONES = [
+      [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],[0,17]
+    ];
+
+    const particles = Array.from({ length: COUNT }, () => ({
+      x: (Math.random() - 0.5) * 900,
+      y: (Math.random() - 0.5) * 600,
+      z: (Math.random() - 0.5) * 400,
+      vx: 0, vy: 0, vz: 0,
+      tx: 0, ty: 0, tz: 0,
+      size: 1.2 + Math.random() * 1.9
+    }));
+
+    let currentShape = 'scatter';
+    let currentColor = '#60a5fa';
+    let handLandmarker = null;
+    let stream = null;
+    let running = false;
+    let lastDetectAt = 0;
+    let hands = [];
+    let rotY = 0;
+
+    // Offscreen text rasterizer for "I LOVE YOU" particle formation
+    const textCanvas = document.createElement('canvas');
+    textCanvas.width = 720; textCanvas.height = 180;
+    const tctx = textCanvas.getContext('2d');
+    tctx.fillStyle = '#fff';
+    tctx.font = '900 112px system-ui, sans-serif';
+    tctx.textAlign = 'center';
+    tctx.textBaseline = 'middle';
+    tctx.fillText('I LOVE YOU', 360, 96);
+    const imgData = tctx.getImageData(0, 0, textCanvas.width, textCanvas.height).data;
+    const textPoints = [];
+    for (let y = 0; y < textCanvas.height; y += 4) {
+      for (let x = 0; x < textCanvas.width; x += 4) {
+        if (imgData[(y * textCanvas.width + x) * 4 + 3] > 140) {
+          textPoints.push({ x: (x - 360) * 1.25, y: (y - 96) * 1.25 });
+        }
+      }
+    }
+
+    function resize() {
+      const dpr = Math.min(devicePixelRatio || 1, 1.75);
+      stage.width = Math.floor(innerWidth * dpr);
+      stage.height = Math.floor(innerHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      pipCanvas.width = pipCanvas.clientWidth || 210;
+      pipCanvas.height = pipCanvas.clientHeight || 130;
+    }
+    addEventListener('resize', resize);
+    resize();
+
+    function applyShape(shape) {
+      currentShape = shape;
+      shapePill.textContent = `SHAPE: ${shape.toUpperCase()}`;
+      document.querySelectorAll('button[data-shape]').forEach((b) =>
+        b.classList.toggle('active', b.dataset.shape === shape)
+      );
+
+      for (let i = 0; i < COUNT; i++) {
+        const p = particles[i];
+        if (shape === 'scatter') {
+          currentColor = '#60a5fa';
+          p.tx = (Math.random() - 0.5) * 760;
+          p.ty = (Math.random() - 0.5) * 460;
+          p.tz = (Math.random() - 0.5) * 320;
+        } else if (shape === 'heart') {
+          currentColor = '#fb7185';
+          const t = (i / COUNT) * Math.PI * 2;
+          const s = 12.5 + (Math.random() - 0.5) * 2.2;
+          p.tx = 16 * Math.pow(Math.sin(t), 3) * s;
+          p.ty = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) * s;
+          p.tz = (Math.random() - 0.5) * 45;
+        } else if (shape === 'saturn') {
+          currentColor = '#fb923c';
+          if (i < COUNT * 0.48) {
+            const u = Math.random() * Math.PI * 2;
+            const v = Math.acos(2 * Math.random() - 1);
+            const r = 88;
+            p.tx = r * Math.sin(v) * Math.cos(u);
+            p.ty = r * Math.cos(v);
+            p.tz = r * Math.sin(v) * Math.sin(u);
+          } else {
+            const a = Math.random() * Math.PI * 2;
+            const r = 148 + Math.random() * 96;
+            p.tx = Math.cos(a) * r;
+            p.ty = Math.sin(a) * r * 0.24;
+            p.tz = Math.sin(a) * r;
+          }
+        } else if (shape === 'text') {
+          currentColor = '#38bdf8';
+          const pt = textPoints[i % textPoints.length] || { x: 0, y: 0 };
+          p.tx = pt.x + (Math.random() - 0.5) * 4;
+          p.ty = pt.y + (Math.random() - 0.5) * 4;
+          p.tz = (Math.random() - 0.5) * 26;
+        } else if (shape === 'pillar') {
+          currentColor = '#f472b6';
+          p.tx = (Math.random() - 0.5) * 68;
+          p.ty = (Math.random() - 0.5) * 360;
+          p.tz = (Math.random() - 0.5) * 68;
+        } else if (shape === 'cluster') {
+          currentColor = '#fbbf24';
+          const r = Math.pow(Math.random(), 0.7) * 110;
+          const a = Math.random() * Math.PI * 2;
+          const b = Math.acos(2 * Math.random() - 1);
+          p.tx = r * Math.sin(b) * Math.cos(a);
+          p.ty = r * Math.cos(b);
+          p.tz = r * Math.sin(b) * Math.sin(a);
+        }
+      }
+    }
+
+    document.querySelectorAll('button[data-shape]').forEach((b) =>
+      b.addEventListener('click', () => applyShape(b.dataset.shape))
+    );
+
+    function countExtendedFingers(lm) {
+      const tips = [8, 12, 16, 20];
+      const pips = [6, 10, 14, 18];
+      let count = 0;
+      for (let i = 0; i < 4; i++) if (lm[tips[i]].y < lm[pips[i]].y - 0.03) count++;
+      if (Math.hypot(lm[4].x - lm[17].x, lm[4].y - lm[17].y) > 0.16) count++;
+      return count;
+    }
+
+    async function initModel() {
+      if (handLandmarker) return handLandmarker;
+      gesturePill.textContent = 'AI: LOADING...';
+      const vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+          delegate: 'GPU'
+        },
+        runningMode: 'VIDEO',
+        numHands: 1
+      });
+      return handLandmarker;
+    }
+
+    btnCam.addEventListener('click', async () => {
+      if (running) {
+        stream?.getTracks().forEach((t) => t.stop());
+        stream = null; running = false; hands = [];
+        btnCam.textContent = 'START CAM';
+        btnCam.classList.remove('stop'); btnCam.classList.add('primary');
+        gesturePill.textContent = 'GESTURE: OFF';
+        return;
+      }
+      try {
+        await initModel();
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false
+        });
+        pipVideo.srcObject = stream;
+        await pipVideo.play();
+        running = true;
+        btnCam.textContent = 'STOP CAM';
+        btnCam.classList.remove('primary'); btnCam.classList.add('stop');
+        gesturePill.textContent = 'GESTURE: ACTIVE';
+      } catch {
+        gesturePill.textContent = 'CAM: BLOCKED';
+      }
+    });
+
+    function drawPip() {
+      const pw = pipCanvas.width, ph = pipCanvas.height;
+      pctx.clearRect(0, 0, pw, ph);
+      if (running && pipVideo.readyState >= 2) {
+        pctx.save();
+        pctx.translate(pw, 0); pctx.scale(-1, 1);
+        pctx.drawImage(pipVideo, 0, 0, pw, ph);
+        pctx.restore();
+      }
+      for (const lm of hands) {
+        pctx.strokeStyle = '#38bdf8'; pctx.lineWidth = 1.6;
+        for (const [a, b] of BONES) {
+          pctx.beginPath();
+          pctx.moveTo((1 - lm[a].x) * pw, lm[a].y * ph);
+          pctx.lineTo((1 - lm[b].x) * pw, lm[b].y * ph);
+          pctx.stroke();
+        }
+      }
+    }
+
+    function loop(now) {
+      requestAnimationFrame(loop);
+      const w = innerWidth, h = innerHeight;
+
+      if (running && handLandmarker && pipVideo.readyState >= 2 && now - lastDetectAt > 55) {
+        lastDetectAt = now;
+        const res = handLandmarker.detectForVideo(pipVideo, now);
+        hands = res.landmarks || [];
+        if (hands.length > 0) {
+          const f = countExtendedFingers(hands[0]);
+          gesturePill.textContent = `FINGERS: ${f}`;
+          if (f >= 5 && currentShape !== 'scatter') applyShape('scatter');
+          else if (f === 4 && currentShape !== 'text') applyShape('text');
+          else if (f === 3 && currentShape !== 'saturn') applyShape('saturn');
+          else if (f === 2 && currentShape !== 'heart') applyShape('heart');
+          else if (f === 1 && currentShape !== 'pillar') applyShape('pillar');
+          else if (f === 0 && currentShape !== 'cluster') applyShape('cluster');
+        }
+      }
+      drawPip();
+
+      ctx.fillStyle = '#06070c';
+      ctx.fillRect(0, 0, w, h);
+
+      rotY += 0.0045;
+      const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+      const fov = 560;
+      const cx = w * 0.5, cy = h * 0.5;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = currentColor;
+
+      for (let i = 0; i < COUNT; i++) {
+        const p = particles[i];
+        p.vx += (p.tx - p.x) * 0.045;
+        p.vy += (p.ty - p.y) * 0.045;
+        p.vz += (p.tz - p.z) * 0.045;
+        p.vx *= 0.85; p.vy *= 0.85; p.vz *= 0.85;
+        p.x += p.vx; p.y += p.vy; p.z += p.vz;
+
+        const rx = p.x * cosY - p.z * sinY;
+        const rz = p.x * sinY + p.z * cosY;
+        const scale = fov / (fov + rz + 320);
+        const sx = cx + rx * scale;
+        const sy = cy + p.y * scale;
+        const rad = Math.max(0.8, p.size * scale);
+
+        ctx.fillRect(sx - rad * 0.5, sy - rad * 0.5, rad, rad);
+      }
+      ctx.restore();
+    }
+
+    applyShape('scatter');
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
